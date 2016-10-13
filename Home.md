@@ -1,14 +1,16 @@
-Canal MySql RabbitMQ Redis/memcached/mongodb 的nosql同步 （多读、nosql延时不严格 需求）
+![image](https://github.com/liukelin/canal_mysql_nosql_sync/raw/master/img/system-image.png)
+
+基于 Canal 的 MySql RabbitMQ Redis/memcached/mongodb 的nosql同步 （多读、nosql延时不严格 需求）
 
 	1.mysql主从配置
 
-	2.对从库 mysql binlog(row) parser 这一步交给canal
+	2.对mysql binlog(row) parser 这一步交给canal
 
 	3.MQ对解析后binlog增量数据的推送
 
 	4.对MQ数据的消费（接收+数据解析，考虑消费速度，MQ队列的阻塞）
 
-	5.数据写入/修改到nosql （redis的主从）
+	5.数据写入/修改到nosql （redis的主从/hash分片）
 
 	6.保证对应关系的简单性：一个mysql表对应一个 redis实例（redis单线程，多实例保证分流不阻塞），关联关系数据交给接口业务
 
@@ -20,7 +22,8 @@ Canal MySql RabbitMQ Redis/memcached/mongodb 的nosql同步 （多读、nosql延
 
 
 
-Mysql Redis/memcached nosql的缓存 （多读写需求）
+传统 Mysql Redis/memcached nosql的缓存 （业务同步）
+        从cache读取数据->
 
 	1.对数据在mysql的hash算法分布(db/table/分区)，每个hash为节点（nosql数据全部失效时候，可保证mysql各节点可支持直接读取的性能）
 
@@ -32,20 +35,21 @@ Mysql Redis/memcached nosql的缓存 （多读写需求）
 
 	5.恢复节点数据
 
-	6.
+	6.请求：http->webserver->【对key计算一致性hash节点】->connect对应的redis实例
+	                                                    
+	                                                    ->1.redis(有数据)-> 返回数据
 
-	请求：http->webserver->【业务寻址hash节点】->1.redis(有数据)-> 返回数据
+				                            ->2.redis(无数据)-> mysql (并写入数据redis) -> 返回数据
 
-										    ->2.redis(无数据)-> mysql (并写入数据redis) -> 返回数据
+		                                            ->3.redis节点挂掉-> 业务寻址hash替代节点 
+		                                                                      -> 3.1 redis(有数据) -> 返回数据
 
-										    ->3.redis节点挂掉-> 业务寻址hash替代节点 -> redis(有数据) -> 返回数据
-
-										                                          -> redis(无数据) -> mysql (
-
-										                                          并写入数据redis) -> 返回数据
+										      -> 3.2 redis(无数据) -> mysql(并写入数据redis) -> 返回数据
 
 
-部署(详情查看wiki):
+ ![image](https://github.com/liukelin/canal_mysql_nosql_sync/raw/master/img/canal-mysql-nosql.png)
+
+部署:
 
 	阿里canal纯java开发，所以要先安装java环境
 
@@ -64,7 +68,7 @@ mysql配置：
 	保存并退出，并重启mysql
 		$ sudo service mysql restart
 	
-	2.创建 mysql账号密码（账号密码自定）
+	2.创建 mysql账号密码（账号密码自定 权限自定）
 	
 		CREATE USER canal IDENTIFIED BY 'canal';    
 		GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'canal'@'%';  
@@ -75,7 +79,8 @@ canal server 配置启动：
 	
 	canal server 模拟mysql从库并向mysql发送dump命令获取mysql binlog数据。
 	
-	1.下载解压项目，这里提供了1.0.22版本:canal.deployer-1.0.22.tar.gz(https://github.com/liukelin/canal_mysql_nosql_sync/files/426724/canal.deployer-1.0.22.tar.gz) 可从下载最新版本：https://github.com/alibaba/canal/releases
+	1.下载解压项目，这里提供了1.0.22版本:canal.deployer-1.0.22.tar.gz(https://github.com/liukelin/canal_mysql_nosql_sync/files/426724/canal.deployer-1.0.22.tar.gz) 
+	可从阿里项目下载最新版本 deployer ：https://github.com/alibaba/canal/releases
 	
 	2.配置项目：
 		# 公共配置
@@ -103,52 +108,77 @@ canal server 配置启动：
 	3.启动：
 		$ sh bin/startup.sh
 		
-	日志文件：$ less logs/canal/canal.log	   # canal server端运行日志
-		  $ less logs/example/example.log  # canal client端连接日志
-		  $ logs/example/meta.log 	   # 实例binlog 读取记录文件
+	日志文件：$ less logs/canal/canal.log	    # canal server端运行日志
+		  $ less logs/example/example.log   # canal client端连接日志
+		  $ logs/example/meta.log 	    # 实例binlog 读取记录文件（记录变更位置，默认为新增变更(tail)）
 
 canal client 配置启动：
 	
-	canal client将从canal server获取的binlog数据最终以json行格式保存到指定文件。
+	canal client将从canal server获取的binlog数据最终以json行格式保存到指定文件(也可省略这步，直接发送到MQ)。
 	
-	1.下载解压项目，这里自己写了个基于1.0.22版本的项目:canal_client1.0.22.zip(https://github.com/liukelin/canal_mysql_nosql_sync/files/426769/canal_client1.0.22.zip), 源码查看：
+	1.下载解压项目，这里自己写了个基于1.0.22版本的项目:canal_client1.0.22.zip(https://github.com/liukelin/canal_mysql_nosql_sync/releases ), 源码查看：canal-client
 		
 	2.基本配置
 		
 		$vim conf/canal.properties
 		
-		# cancal server host， canal server的连接IP
+		# cancal server host， 上面 canal server的IP
 		canal.server.host = 127.0.0.1
 		
-		# cancal server port，canal server的连接端口 
+		# cancal server port，上面 canal server的启动端口 
 		canal.server.port = 11111
 		
-		# 实例 默认 example
-		canal.server.instance = example
-		
-		# 每次获取binlog数据 行数
-		canal.batchsize = 1000
-		
-		# 每次获取等待时间单位/ms
-		canal.sleep = 1000
-		
 		# 数据保存路径 ，自行指定
-		canal.binlog.dir = /home/deploy/log/db_data
+		canal.binlog.dir = db_data
+		
+		# 可选rabbitmq/redis/kafka 作为队列（这里使用 rabbitmq 作为队列传输）
+		canal.mq = rabbitmq 
+
+		###### rabbitmq 基本配置 #####
+		rabbitmq.host = 127.0.0.1
+		rabbitmq.port = 5672
+		rabbitmq.user = test
+		rabbitmq.pass = 123456
+
 		
 		保存退出。
 	
-	3.启动：
+	3.启动canal client：
 	
 		$ sh start_canal_client.sh
 		
 
-最终结果：
- /home/deploy/log/db_data/binlog_xxxx.log
- 
- {"binlog":"mysql-bin.000008:26280","db":"duobao","table":"orders_code","eventType":"INSERT","before":"","after":{"code":"10000027","code_id":"339","create_time":"2016-08-21 16:48:46","orders_id":"145","orders_no":"20160821164844108919","period_id":"17","uid":"1","user":"123"},"time":"2016-08-22 09:53:28"}
+修改mysql数据触发。
 
-消费数据：
-	如：client1和client2 需要消费这些数据， 他们得到的数据一样
+最终结果：
+	eventType ：操作类型（UPDATE/INSERTDELETE）
+	db：   涉及库
+	table: 涉及表
+	before:变更前数据
+	after: 变更后数据
+	time:  操作时间
+	
+
+        $less db_data/binlog_xxxx.log
+ 
+        {"binlog":"mysql-bin.000009:1235","db":"test","table":"users","eventType":"UPDATE","before":{"uid":"8","username":"duobao153713223"},"after":{"uid":"8","username":"duobao153713223"},"time":"2016-08-22 17:47:25"}
+
+        {"binlog":"mysql-bin.000009:1533","db":"test","table":"users","eventType":"DELETE","before":"","after":{"uid":"8","username":"duobao153713223"},"time":"2016-08-22 17:48:09"}
+
+        {"binlog":"mysql-bin.000009:1790","db":"test","table":"users","eventType":"INSERT","before":"","after":{"uid":"9","username":"test2"},"time":"2016-08-22 17:48:45"}
+
+消费数据：（这里使用python3/rabbitmq/redis 作为案例，实际可根据业务需求）
+        
+	流程 ：file数据-> MQ -> nosql
+	
+	MQ: rabbitMQ
+	
+	语言：python3
+	
+	NoSql: redis
+	
+	
+	多项目订阅需求，如：client1和client2 需要消费这些数据， 他们得到的数据一样
 	开始考虑直接用队列：
 	队列数据： [A, B, C, D] 
 	client1 ：
@@ -160,11 +190,47 @@ canal client 配置启动：
 	           消费进程2：获取CD
 	
 	这样的话，如果使用rabbitMQ 就必须给每个 client 提供独立的队列。并独立消费
-	使用kafka，利用他的分组group,每个client 为一个组，这样就可保证，数据给每个组一致。
+	1、使用kafka，利用他的分组group,每个client 为一个组，这样就可保证，数据给每个组一致。
+	2、对每个项目需求开独立的 canal server instance 和 canal client实例
 	
 
-
+	配置：
+	   语言：python3
+	   pip：pika redis
+	   
+	   项目代码： python_sync_nosql
+	   修改配置文件config.py
+	   	# 最终存储数据redis
+		redis_host = '127.0.0.1'
+		redis_port = 6379
 		
-.....end 后续。。。
+		###### rabbitmq 基本配置 #####
+		rabbitmq_host = '127.0.0.1'
+		rabbitmq_port = 5672
+		rabbitmq_user = 'test'    
+		rabbitmq_pass = '123456'
+		
+		# 设置对每个table存储使用的key字段
+		redis_cache_map = {
+    			# db
+			'test':{
+	        		# table      
+				'users':'uid',  # 
+		  	}
+		}
+	 
+	 运行脚本：
+	 	$ python3 startup.py
+	 
 
+数据最终存储为Redis 的 hash结构，key为 db_table_id
+![image](https://github.com/liukelin/canal_mysql_nosql_sync/raw/master/img/redis-hash.png)
+	 
 
+<h1>资源下载</h1>
+
+ canal server 服务端deployer： https://github.com/alibaba/canal/releases/tag/canal-1.0.22
+ 
+ canal client 客户端： https://github.com/liukelin/canal_mysql_nosql_sync/releases/tag/1.0.22.2
+ 
+ 数据消费写入nosql例子: python_sync_nosql 这里是消费rabbitmq数据最终同步到redis
